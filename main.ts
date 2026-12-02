@@ -1,87 +1,118 @@
-// Entry point for "Cutest Kitten Picture Showdown" (make.fun).
+// "Cutest Kitten Picture Showdown" — entry program (make.fun).
 //
-// The picture itself is entry.png: a 1024x1024 AI-generated photo of a
-// tiny cream kitten with huge amber eyes sitting inside an oversized
-// pastel-blue teacup, its little paws gripping the rim, while a wisp of
-// steam curls into the shape of a small heart above its head. Warm
-// golden morning light, soft blurred kitchen behind it.
-// All this program does is hand that finished picture to the grader:
-// it verifies the picture is a real image inside the gate's limits
-// (at most 1 MiB, at most 1024 pixels a side) and writes it to
-// <output dir>/entry.png.
+// What the entry is: one AI-generated 1024x1024 picture of a tiny
+// cream kitten with huge amber eyes, sitting in an oversized pastel-blue
+// teacup with its paws on the rim while the steam above it curls into
+// a little heart. The finished picture lives in this repository as
+// entry.png; this program's only job is to deliver it to the grader.
 //
-// Runs on Node 22 with the standard library only. No network access,
-// no randomness, no environment dependence beyond MAKEFUN_OUTPUT_DIR:
-// running it twice produces byte-identical output.
+// It runs under Node 22 using nothing but the standard library, needs
+// no network, and is fully deterministic: the same entry.png in always
+// produces the same bytes out, so a second run is byte-identical.
 //
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// What it does, in order:
+//   1. reads entry.png from beside this file,
+//   2. confirms it is a complete PNG or JPEG inside the gate limits
+//      (no more than 1 MiB, no side longer than 1024 pixels),
+//   3. writes it to <output dir>/entry.png (MAKEFUN_OUTPUT_DIR,
+//      defaulting to /output),
+//   4. reads the written file back and refuses to finish unless every
+//      byte matches, so a short write can never masquerade as a pass.
+//
+// Usage:
+//   mkdir -p ./out && MAKEFUN_OUTPUT_DIR=./out node main.ts
 
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-const BYTE_CAP = 1_048_576;
-const SIDE_CAP = 1024;
+const MAX_BYTES = 1_048_576;
+const MAX_SIDE = 1024;
+const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+interface PictureInfo {
+  kind: 'PNG' | 'JPEG';
+  width: number;
+  height: number;
+}
 
-// The gate accepts a whole PNG or a whole JPEG, so sniff the magic
-// bytes first and parse dimensions for either format.
-async function imageSize(buf: Buffer): Promise<{ width: number; height: number; format: string }> {
-  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  if (buf.length >= 29 && buf.subarray(0, 8).equals(pngMagic)) {
-    // PNG: IHDR chunk after the 8-byte signature — length (4 bytes),
-    // the ASCII tag "IHDR", then width and height as big-endian uint32.
-    if (buf.toString('latin1', 12, 16) !== 'IHDR') {
-      throw new Error('entry.png has no IHDR chunk in the expected place');
-    }
-    const view = new DataView(buf.buffer, buf.byteOffset + 16, 8);
-    return { width: view.getUint32(0, false), height: view.getUint32(4, false), format: 'PNG' };
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function pngInfo(bytes: Buffer): PictureInfo {
+  // After the 8-byte signature comes a 4-byte length, the ASCII tag
+  // "IHDR", then width and height as big-endian 32-bit integers.
+  if (bytes.toString('latin1', 12, 16) !== 'IHDR') {
+    throw new Error('PNG file without an IHDR chunk where one belongs');
   }
-  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    // JPEG: walk the markers until a Start Of Frame segment (0xC0-0xCF
-    // except 0xC4, 0xC8, 0xCC) gives height then width, big-endian uint16.
-    let pos = 2;
-    while (pos + 9 < buf.length) {
-      if (buf[pos] !== 0xff) throw new Error('entry.png is not a well-formed JPEG');
-      const marker = buf[pos + 1];
-      const segLen = buf.readUInt16BE(pos + 2);
-      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-        return { height: buf.readUInt16BE(pos + 5), width: buf.readUInt16BE(pos + 7), format: 'JPEG' };
-      }
-      pos += 2 + segLen;
+  const dims = new DataView(bytes.buffer, bytes.byteOffset + 16, 8);
+  return { kind: 'PNG', width: dims.getUint32(0, false), height: dims.getUint32(4, false) };
+}
+
+function jpegInfo(bytes: Buffer): PictureInfo {
+  // Step through the JPEG markers until a Start Of Frame segment
+  // (0xC0..0xCF, skipping 0xC4, 0xC8 and 0xCC) reports the height
+  // first and then the width, each a big-endian 16-bit integer.
+  let offset = 2;
+  while (offset + 9 < bytes.length) {
+    if (bytes[offset] !== 0xff) {
+      throw new Error('JPEG marker stream is broken');
     }
-    throw new Error('entry.png has no JPEG Start Of Frame segment');
+    const marker = bytes[offset + 1];
+    const segmentLength = bytes.readUInt16BE(offset + 2);
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return {
+        kind: 'JPEG',
+        height: bytes.readUInt16BE(offset + 5),
+        width: bytes.readUInt16BE(offset + 7),
+      };
+    }
+    offset += 2 + segmentLength;
   }
-  throw new Error('entry.png is neither a PNG nor a JPEG file');
+  throw new Error('JPEG file with no Start Of Frame segment');
 }
 
-const image = await readFile(new URL('./entry.png', import.meta.url));
-
-if (image.length === 0) {
-  throw new Error('entry.png is empty');
-}
-if (image.length > BYTE_CAP) {
-  throw new Error(`entry.png is ${image.length} bytes, over the ${BYTE_CAP} byte cap`);
-}
-const { width, height, format } = await imageSize(image);
-if (width > SIDE_CAP || height > SIDE_CAP) {
-  throw new Error(`entry.png is ${width}x${height}, over the ${SIDE_CAP}x${SIDE_CAP} cap`);
+function identify(bytes: Buffer): PictureInfo {
+  if (bytes.length >= 29 && bytes.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    return pngInfo(bytes);
+  }
+  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return jpegInfo(bytes);
+  }
+  throw new Error('entry.png is neither a complete PNG nor a complete JPEG');
 }
 
-await mkdir(OUT_DIR, { recursive: true });
-const dest = join(OUT_DIR, 'entry.png');
-await writeFile(dest, image);
+async function main(): Promise<void> {
+  const picture = await readFile(new URL('./entry.png', import.meta.url));
+  if (picture.length === 0) {
+    throw new Error('entry.png is empty');
+  }
+  if (picture.length > MAX_BYTES) {
+    throw new Error(`entry.png is ${picture.length} bytes, above the ${MAX_BYTES} byte limit`);
+  }
 
-// Verify the write round-tripped: re-read what landed on disk and
-// refuse to report success if even one byte differs, so a truncated
-// or partial write can never pass as a valid entry.
-const written = await readFile(dest);
-if (!written.equals(image)) {
-  throw new Error(`wrote ${dest} but re-read ${written.length} bytes, expected ${image.length}`);
+  const info = identify(picture);
+  if (info.width > MAX_SIDE || info.height > MAX_SIDE) {
+    throw new Error(`entry.png is ${info.width}x${info.height}, above the ${MAX_SIDE}x${MAX_SIDE} limit`);
+  }
+
+  await mkdir(OUTPUT_DIR, { recursive: true });
+  const target = join(OUTPUT_DIR, 'entry.png');
+  await writeFile(target, picture);
+
+  const roundTripped = await readFile(target);
+  if (!roundTripped.equals(picture)) {
+    throw new Error(
+      `wrote ${target} but reading it back gave ${roundTripped.length} bytes, not ${picture.length}`,
+    );
+  }
+
+  const fingerprint = createHash('sha256').update(picture).digest('hex');
+  console.log(
+    `entry.png ready: ${info.kind} ${info.width}x${info.height}, ${picture.length} bytes, sha256 ${fingerprint} -> ${target}`,
+  );
 }
 
-// Print a fingerprint so repeated grader runs can be compared by
-// stdout alone: same bytes in, same hash out.
-const sha256 = createHash('sha256').update(image).digest('hex');
-console.log(`wrote ${dest} (${format}, ${image.length} bytes, ${width}x${height}, sha256 ${sha256})`);
+main().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
+});
